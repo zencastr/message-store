@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import Optional, Dict, Callable
+from typing import Awaitable, Optional, Dict, Callable, Mapping
 
 from nats.aio.client import Client
 import nats.errors
@@ -12,6 +12,8 @@ from .message_store_protocol import MessageStoreProtocol
 from .projections.fetch import Fetch
 from .projections.projection import Projection
 from .message_from_subscription import MessageFromSubscription
+from .snapshots.kv_snapshot_repository import KvSnapshotRepository
+from .snapshots.snapshotting import SnapshotRepository, Snapshotting
 from .subscriptions.subscription import Subscription
 from .message_store_logger import message_store_logger
 from .timeout_exception import TimeoutException
@@ -24,6 +26,7 @@ class MessageStore(MessageStoreProtocol):
         nats_connection: Client,
         prefix: str,
         should_create_missing_streams: bool = False,
+        snapshot_repository: Optional[SnapshotRepository] = None,
     ):
         if prefix.endswith("."):
             prefix = prefix[:-1]
@@ -32,6 +35,9 @@ class MessageStore(MessageStoreProtocol):
         self._should_create_missing_streams = should_create_missing_streams
         self._nats_subject_prefix = f"{prefix}." if prefix != "" else ""
         self._nats_stream_prefix = f"{prefix}-" if prefix != "" else ""
+        self._snapshot_repository = snapshot_repository or KvSnapshotRepository(
+            self._jetstream, bucket_prefix=self._nats_stream_prefix
+        )
 
     async def ensure_stream(
         self,
@@ -112,11 +118,29 @@ class MessageStore(MessageStoreProtocol):
             initial_backoff_time_in_seconds=0.25,
         )
 
-    async def fetch(self, subject: str, projection: Projection):
-        fetcher = Fetch(self._jetstream, self._nats_subject_prefix)
+    async def fetch(
+        self,
+        subject: str,
+        projection: Projection,
+        until_seq: Optional[int] = None,
+        snapshotting: Optional[Snapshotting] = None,
+    ):
+        """
+        Returns the result of projecting the messages of the subject (automatically prefixed by
+        the prefix provided to the ctor)
+        until_seq - ignore messages with a sequence number greater than this
+        snapshotting - save the result and only project the messages that come after it the next
+        time. By default snapshots are saved in the NATS KV bucket {prefix}-py-{name}-v{version},
+        which has to exist, otherwise a warning is logged and all the messages are projected.
+        """
+        fetcher = Fetch(
+            self._jetstream, self._nats_subject_prefix, self._snapshot_repository
+        )
 
         return await retry_with_exponential_backoff(
-            lambda: fetcher.fetch(subject, projection),
+            lambda: fetcher.fetch(
+                subject, projection, until_seq=until_seq, snapshotting=snapshotting
+            ),
             max_retries=5,
             initial_backoff_time_in_seconds=5,
             is_retriable=lambda e: isinstance(e, nats.errors.TimeoutError)
@@ -133,7 +157,7 @@ class MessageStore(MessageStoreProtocol):
         self,
         subject: str,
         consumer_name: str,
-        handlers: dict[str, Callable[[MessageFromSubscription], None]],
+        handlers: Mapping[str, Callable[[MessageFromSubscription], Awaitable | None]],
         max_number_of_retries: int = 3,
         dead_letter_subject: Optional[str] = None,
     ) -> Subscription:

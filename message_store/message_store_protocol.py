@@ -1,10 +1,11 @@
-from typing import Callable, Dict, Optional, Protocol
+from typing import Awaitable, Callable, Dict, Mapping, Optional, Protocol
 
 from nats.js.api import PubAck
 
 from .message import Message
 from .message_from_subscription import MessageFromSubscription
 from .projections.projection import Projection
+from .snapshots.snapshotting import Snapshotting
 from .subscriptions.subscription import Subscription
 
 
@@ -42,12 +43,18 @@ class MessageStoreProtocol(Protocol):
         self,
         subject: str,
         consumer_name: str,
-        handlers: Dict[str, Callable[[MessageFromSubscription], None]],
+        handlers: Mapping[str, Callable[[MessageFromSubscription], Awaitable | None]],
         max_number_of_retries: int = 3,
         dead_letter_subject: Optional[str] = None,
     ) -> Subscription: ...
 
-    async def fetch(self, subject: str, projection: Projection): ...
+    async def fetch(
+        self,
+        subject: str,
+        projection: Projection,
+        until_seq: Optional[int] = None,
+        snapshotting: Optional[Snapshotting] = None,
+    ): ...
 
     async def wait_for(
         self, subject: str, predicate: Callable[[Message], bool], timeout: int = 5

@@ -11,7 +11,16 @@ class Projection(Generic[T]):
         handlers: dict[str, Callable[[T, MessageFromSubscription], T]],
     ):
         self.handlers = handlers
+        self._init = init
         self._entity = init()
+
+    def reset(self) -> None:
+        """Discards what was projected so far and goes back to the initial value"""
+        self._entity = self._init()
+
+    def restore(self, entity: T) -> None:
+        """Continues from a previous result, e.g. one that was saved in a snapshot"""
+        self._entity = entity
 
     def handle(self, type: str, message: MessageFromSubscription):
         if type in self.handlers:

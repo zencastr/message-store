@@ -2,12 +2,13 @@ from nats.errors import TimeoutError, ConnectionClosedError
 from nats.aio.client import Client as NatsClient
 from nats.js.client import JetStreamContext
 from nats.aio.msg import Msg
-from typing import Dict, Callable, Optional
+from typing import Awaitable, Callable, Mapping, Optional
 from ..message_from_subscription import MessageFromSubscription
 from .progress_reporter import ProgressReporter
 import asyncio
 from ..message_store_logger import message_store_logger
 import json
+import inspect
 
 
 class Subscription:
@@ -18,7 +19,7 @@ class Subscription:
         nats_subject_prefix: str,
         subject: str,
         consumer_name: str,
-        handlers: Dict[str, Callable[[MessageFromSubscription], None]],
+        handlers: Mapping[str, Callable[[MessageFromSubscription], Awaitable | None]],
         max_number_of_retries: Optional[int] = 3,
         dead_letter_subject: Optional[str] = None,
     ):
@@ -63,6 +64,7 @@ class Subscription:
                     )
                     break
 
+                message: MessageFromSubscription | None = None
                 try:
                     if self._was_message_redelivered_too_many_times(jetstream_message):
                         await self._terminate_message(jetstream_message)
@@ -79,13 +81,12 @@ class Subscription:
                         message_store_logger.debug(
                             f"Calling handler for {message.type}, full message: {json.dumps(message.to_dict(), indent=2)}",
                         )
-                        if asyncio.iscoroutinefunction(self._handlers[message.type]):
-                            await self._handlers[message.type](message)
-                        else:
-                            self._handlers[message.type](message)
+                        handler_result = self._handlers[message.type](message)
+                        if inspect.isawaitable(handler_result):
+                            await handler_result
                     else:
                         message_store_logger.debug(
-                            f"Ignoring message. Could not find a handler for message with type {message.type}, subject: {jetstream_message.subject}, stream: {jetstream_message.metadata.stream}. Full message:"\
+                            f"Ignoring message. Could not find a handler for message with type {message.type}, subject: {jetstream_message.subject}, stream: {jetstream_message.metadata.stream}. Full message:"
                             f"{json.dumps(message.to_dict(), indent=2)}",
                         )
                     if message.is_marked_for_termination():
@@ -102,7 +103,7 @@ class Subscription:
                         f"Failed to handle message with subject {jetstream_message.subject}, seq: {jetstream_message.metadata.sequence.stream}, data: {jetstream_message.data}, exception: {type(exception).__name__} {exception}"
                     )
                     if not self._nats_connection.is_closed:
-                        if message.is_marked_for_termination():
+                        if message is not None and message.is_marked_for_termination():
                             await self._terminate_message(jetstream_message)
                         else:
                             await jetstream_message.nak()
@@ -125,9 +126,14 @@ class Subscription:
 
     async def _terminate_message(self, message: Msg):
         await message.term()
-        overdelivery_warning = f" This attempt (#{message.metadata.num_delivered}) exceeds max of {self._max_number_of_retries}" if self._was_message_redelivered_too_many_times(message) else ""
+        overdelivery_warning = (
+            f" This attempt (#{message.metadata.num_delivered}) exceeds max of {self._max_number_of_retries}"
+            if self._was_message_redelivered_too_many_times(message)
+            else ""
+        )
         message_store_logger.warning(
-            f"Giving up on processing message #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream}." + overdelivery_warning
+            f"Giving up on processing message #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream}."
+            + overdelivery_warning
         )
         if self._dead_letter_subject is not None:
             failed_message_subject_without_prefix = message.subject[
