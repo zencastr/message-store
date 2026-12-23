@@ -238,6 +238,28 @@ class FetchTests(unittest.TestCase):
 
         self.assertEqual(result, {"count": 1})
 
+    def test_retrying_a_fetch_that_failed_midway_does_not_apply_messages_twice(self):
+        projection = create_count_projection()
+        messages = [{"type": "TheEvent", "data": {}}] * 2
+        failing_fetch = TestableFetch(messages_to_return=messages, last_seq=3)
+        failing_fetch.subscription_mock.messages = fail_after(
+            failing_fetch.subscription_mock.messages, asyncio.TimeoutError()
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            asyncio.run(failing_fetch.fetch("subject", projection))
+
+        result = asyncio.run(
+            TestableFetch(messages_to_return=messages).fetch("subject", projection)
+        )
+
+        self.assertEqual(result, {"count": 2})
+
+
+async def fail_after(messages, error):
+    async for message in messages:
+        yield message
+    raise error
+
 
 def create_count_projection():
     return Projection(
@@ -254,6 +276,7 @@ class TestableFetch(Fetch):
         sequence_numbers=None,
         last_seq=None,
         fail_if_read_past_the_end=False,
+        snapshot_repository=None,
     ):
         """
         sequence_numbers defaults to 1, 2, 3...
@@ -288,6 +311,7 @@ class TestableFetch(Fetch):
                 delete_consumer=self.delete_consumer_mock,
             ),
             nats_prefix,
+            snapshot_repository or mock.AsyncMock(),
         )
 
     async def _create_messages_iterator(

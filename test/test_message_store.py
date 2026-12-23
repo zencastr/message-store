@@ -7,23 +7,10 @@ import asyncio
 import pytest
 import pytest_asyncio
 
-import nats
 import nats.js.errors
 from nats.aio.client import Client
 
 from message_store import Message, MessageStore, Projection
-
-
-@pytest_asyncio.fixture
-async def nats_client():
-    async with asyncio.Semaphore(1):
-        client = await nats.connect("nats://127.0.0.1:4222")
-        jetstream = client.jetstream()
-        # ensure no streams exist for each test
-        for stream_info in await jetstream.streams_info():
-            await jetstream.delete_stream(stream_info.config.name)
-        yield client
-        await client.close()
 
 
 @pytest.mark.asyncio
@@ -88,3 +75,12 @@ async def test_fetch_when_stream_does_not_exist_raises(nats_client: Client):
     message_store = MessageStore(nats_client, prefix="test")
     with pytest.raises(nats.js.errors.NotFoundError):
         await message_store.fetch("missing.a", create_collect_projection())
+
+
+@pytest.mark.asyncio
+async def test_fetch_until_seq(message_store_with_interleaved_messages):
+    message_store = message_store_with_interleaved_messages
+    result = await asyncio.wait_for(
+        message_store.fetch("cat.a", create_collect_projection(), until_seq=52), 5
+    )
+    assert result == [0, 1]

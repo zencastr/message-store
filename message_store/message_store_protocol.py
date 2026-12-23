@@ -5,6 +5,7 @@ from nats.js.api import PubAck
 from .message import Message
 from .message_from_subscription import MessageFromSubscription
 from .projections.projection import Projection
+from .snapshots.snapshotting import Snapshotting
 from .subscriptions.subscription import Subscription
 
 
@@ -47,7 +48,13 @@ class MessageStoreProtocol(Protocol):
         dead_letter_subject: Optional[str] = None,
     ) -> Subscription: ...
 
-    async def fetch(self, subject: str, projection: Projection): ...
+    async def fetch(
+        self,
+        subject: str,
+        projection: Projection,
+        until_seq: Optional[int] = None,
+        snapshotting: Optional[Snapshotting] = None,
+    ): ...
 
     async def wait_for(
         self, subject: str, predicate: Callable[[Message], bool], timeout: int = 5
