@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import Optional, Dict, Callable
+from typing import Awaitable, Optional, Dict, Callable, Mapping
 
 from nats.aio.client import Client
 import nats.errors
@@ -133,7 +133,7 @@ class MessageStore(MessageStoreProtocol):
         self,
         subject: str,
         consumer_name: str,
-        handlers: dict[str, Callable[[MessageFromSubscription], None]],
+        handlers: Mapping[str, Callable[[MessageFromSubscription], Awaitable | None]],
         max_number_of_retries: int = 3,
         dead_letter_subject: Optional[str] = None,
     ) -> Subscription:

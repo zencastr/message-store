@@ -1,4 +1,4 @@
-from typing import Callable, Dict, Optional, Protocol
+from typing import Awaitable, Callable, Dict, Mapping, Optional, Protocol
 
 from nats.js.api import PubAck
 
@@ -42,7 +42,7 @@ class MessageStoreProtocol(Protocol):
         self,
         subject: str,
         consumer_name: str,
-        handlers: Dict[str, Callable[[MessageFromSubscription], None]],
+        handlers: Mapping[str, Callable[[MessageFromSubscription], Awaitable | None]],
         max_number_of_retries: int = 3,
         dead_letter_subject: Optional[str] = None,
     ) -> Subscription: ...
