@@ -2,9 +2,12 @@ from nats.errors import TimeoutError, ConnectionClosedError
 from nats.aio.client import Client as NatsClient
 from nats.js.client import JetStreamContext
 from nats.aio.msg import Msg
+from nats.js.api import PubAck
+from nats.js.errors import NoStreamResponseError
 from typing import Dict, Callable, Optional
 from ..message_from_subscription import MessageFromSubscription
 from .progress_reporter import ProgressReporter
+from ..retry_with_exponential_backoff import retry_with_exponential_backoff
 import asyncio
 from ..message_store_logger import message_store_logger
 import json
@@ -30,6 +33,7 @@ class Subscription:
         self._consumer_name = consumer_name
         self._is_subscription_active = False
         self._pull_wait_timeout_in_secs = 5
+        self._dead_letter_retry_delay_in_secs = 5
         self._max_number_of_retries = max_number_of_retries
         self._dead_letter_subject = dead_letter_subject
         self._running_subscription_task: Optional[asyncio.Task]
@@ -124,22 +128,46 @@ class Subscription:
         return message.metadata.num_delivered > self._max_number_of_retries
 
     async def _terminate_message(self, message: Msg):
+        # The dead letter has to be saved before the message is terminated, otherwise the message
+        # is lost if saving it fails
+        try:
+            await self._send_to_dead_letter(message)
+        except ConnectionClosedError:
+            raise
+        except Exception as exception:
+            message_store_logger.error(
+                f"Failed to send #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream} to dead letter. It will be redelivered in {self._dead_letter_retry_delay_in_secs} seconds, exception: {type(exception).__name__} {exception}"
+            )
+            await message.nak(delay=self._dead_letter_retry_delay_in_secs)
+            return
+
         await message.term()
         overdelivery_warning = f" This attempt (#{message.metadata.num_delivered}) exceeds max of {self._max_number_of_retries}" if self._was_message_redelivered_too_many_times(message) else ""
         message_store_logger.warning(
             f"Giving up on processing message #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream}." + overdelivery_warning
         )
-        if self._dead_letter_subject is not None:
-            failed_message_subject_without_prefix = message.subject[
-                len(self._nats_subject_prefix) :
-            ]
-            dead_letter_subject_for_failed_msg = (
-                f"{self._dead_letter_subject}.{failed_message_subject_without_prefix}"
-            )
-            message_store_logger.info(
-                f"Sending #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream} to dead letter with subject ({dead_letter_subject_for_failed_msg})"
-            )
-            await self._jetstream_client.publish(
+
+    async def _send_to_dead_letter(self, message: Msg):
+        if self._dead_letter_subject is None:
+            return
+        failed_message_subject_without_prefix = message.subject[
+            len(self._nats_subject_prefix) :
+        ]
+        dead_letter_subject_for_failed_msg = (
+            f"{self._dead_letter_subject}.{failed_message_subject_without_prefix}"
+        )
+        message_store_logger.info(
+            f"Sending #{message.metadata.sequence.stream}, subject {message.subject} from stream {message.metadata.stream} to dead letter with subject ({dead_letter_subject_for_failed_msg})"
+        )
+        # Same id on every attempt, so that a publish that timed out but was saved is not duplicated
+        # (within the stream's duplicate window)
+        msg_id = f"{message.metadata.stream}:{self._consumer_name}:{message.metadata.sequence.stream}"
+        _: PubAck = await retry_with_exponential_backoff(
+            lambda: self._jetstream_client.publish(
                 dead_letter_subject_for_failed_msg,
                 message.data,
-            )
+                headers={"Nats-Msg-Id": msg_id},
+            ),
+            is_retriable=lambda e: isinstance(e, NoStreamResponseError)
+            or getattr(e, "code", None) == 503,
+        )

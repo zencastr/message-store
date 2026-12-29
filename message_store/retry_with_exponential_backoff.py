@@ -32,7 +32,11 @@ async def retry_with_exponential_backoff(
                 raise
             fn_source = inspect.getsource(fn)
             message_store_logger.warning(
-                f"{fn_source} failed. Retrying after {current_backoff_time_in_seconds} seconds (retry #{i + 1}/{max_retries})\n",
+                "%s failed. Retrying after %s seconds (retry #%s/%s)\n%s",
+                fn_source,
+                current_backoff_time_in_seconds,
+                i + 1,
+                max_retries,
                 traceback.format_exc(),
             )
             await asyncio.sleep(current_backoff_time_in_seconds)
